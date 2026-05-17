@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+import re
+import subprocess
+import sys
+import time
+
+BUS_NAME = "org.gnome.SettingsDaemon.Power"
+OBJECT_PATH = "/org/gnome/SettingsDaemon/Power"
+IFACE = "org.waveshare.Brightness"
+PWM_MAX = 1023
+PWM_FLOOR = max(1, PWM_MAX // 100)
+STEP = 5
+
+
+def clamp(value, low, high, default):
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        value = default
+    return max(low, min(high, value))
+
+
+def pwm_for_percent(percent):
+    percent = clamp(percent, 0, 100, 100)
+    return max(PWM_FLOOR, percent * PWM_MAX // 100)
+
+
+def ints(text):
+    return [int(value) for value in re.findall(r"-?\d+", text)]
+
+
+def bus_call(method, signature="", args=None):
+    args = [] if args is None else args
+    cmd = ["busctl", "--user", "call", BUS_NAME, OBJECT_PATH, IFACE, method]
+    if signature:
+        cmd.append(signature)
+        cmd.extend("true" if arg is True else "false" if arg is False else str(arg) for arg in args)
+    result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "brightness service unavailable")
+    return ints(result.stdout)
+
+
+def state():
+    values = bus_call("GetState")
+    if len(values) < 4:
+        raise RuntimeError("brightness service returned incomplete state")
+    return values[:4]
+
+
+def usage():
+    print(
+        """Usage:
+  brightness <0-100|up|down|restore>
+  brightness --direct <0-100|up|down|restore>
+  brightness --block [--delay MS] <0-100|up|down|restore>
+  brightness --delay MS <0-100|up|down|restore>
+  brightness get
+  brightness get-actual
+  brightness get-pwm
+  brightness get-target-pwm
+  brightness get-delay
+  brightness set-delay MS"""
+    )
+
+
+def wait_settled(target, duration_ms):
+    deadline = time.monotonic() + max(2, duration_ms / 1000 + 1)
+    target_pwm = pwm_for_percent(target)
+    while time.monotonic() < deadline:
+        current = state()
+        if current[0] == target and current[2] == target_pwm:
+            return
+        time.sleep(0.05)
+
+
+def main(argv):
+    direct = False
+    block = False
+    delay = -1
+    args = list(argv)
+    while args and args[0].startswith("--"):
+        option = args.pop(0)
+        if option in ("--direct", "--instant", "--no-fade"):
+            direct = True
+        elif option in ("--block", "--wait"):
+            block = True
+        elif option == "--delay":
+            if not args:
+                print("brightness: --delay requires milliseconds", file=sys.stderr)
+                return 1
+            delay = clamp(args.pop(0), 0, 10000, 500)
+        elif option in ("-h", "--help"):
+            usage()
+            return 0
+        else:
+            usage()
+            return 1
+
+    command = args[0] if args else ""
+    current = state()
+    duration = current[3] if delay < 0 else delay
+
+    if command in ("get", "current"):
+        print(current[0])
+        return 0
+    if command == "get-actual":
+        print(current[1])
+        return 0
+    if command == "get-pwm":
+        print(current[2])
+        return 0
+    if command == "get-target-pwm":
+        print(pwm_for_percent(current[0]))
+        return 0
+    if command in ("get-delay", "delay"):
+        print(current[3])
+        return 0
+    if command == "set-delay":
+        if len(args) != 2:
+            print("Usage: brightness set-delay MS", file=sys.stderr)
+            return 1
+        print(bus_call("SetDelay", "i", [clamp(args[1], 0, 10000, 500)])[0])
+        return 0
+
+    if command == "up":
+        target = bus_call("Step", "iib", [STEP, duration, direct])[0]
+    elif command == "down":
+        target = bus_call("Step", "iib", [-STEP, duration, direct])[0]
+    elif command == "restore":
+        target = bus_call("Restore", "ib", [duration, direct])[0]
+    elif re.fullmatch(r"-?\d+", command or ""):
+        target = bus_call("Set", "iib", [clamp(command, 0, 100, 100), duration, direct])[0]
+    else:
+        usage()
+        return 0 if not command else 1
+
+    if block:
+        wait_settled(target, duration)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except RuntimeError as exc:
+        print(f"brightness: {exc}", file=sys.stderr)
+        raise SystemExit(1)
