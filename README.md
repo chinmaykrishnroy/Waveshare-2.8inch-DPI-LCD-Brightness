@@ -20,7 +20,7 @@ It does not change `config.txt`, overlays, cmdline, or kernel backlight setup. I
 Run the installer as the desktop user:
 
 ```bash
-git clone https://github.com/YOURNAME/waveshare-brightness.git
+git clone https://github.com/chinmaykrishnroy/Waveshare-2.8inch-DPI-LCD-Brightness.git
 cd waveshare-brightness
 bash scripts/install.sh
 ```
